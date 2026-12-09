@@ -61,6 +61,9 @@ export type RegionKey = keyof typeof REGIONS;
 const SLOW_TYPES = ['02', '08'];
 const PAGE_SIZE = 9999;
 
+// 강원(51), 전북(52)은 API가 예전 코드(42, 45)를 쓸 수도 있어서 대비
+const OLD_SIDO: Record<string, string> = { '51': '42', '52': '45' };
+
 // 공공데이터포털 API 호출 (많으면 여러 페이지로 나눠 받기)
 async function fetchChargers(zcode: string, zscode: string): Promise<Charger[]> {
   const all: Charger[] = [];
@@ -160,16 +163,25 @@ function summarize(name: string, chargers: Charger[]): RegionSummary {
   };
 }
 
-// 캐시 없이 바로 받아오기 (DB 저장용)
+// [DB 저장용] 4개 지역 중 하나를 캐시 없이 바로 받아오기
 export async function getFreshSummary(key: RegionKey) {
   const r = REGIONS[key];
   const chargers = await fetchChargers(r.zcode, r.zscode);
   return summarize(r.name, chargers);
 }
 
-// 화면용: 5분(300초) 동안은 저장된 결과 재사용 → 하루 호출 한도 보호
-export const getRegionSummary = unstable_cache(
-  async (key: RegionKey) => getFreshSummary(key),
-  ['region-summary-v3'],
-  { revalidate: 300 },
+// [지도용] 전국 아무 시·군·구나 조회 (10분 동안 결과 재사용 → 호출 한도 보호)
+export const getAreaSummary = unstable_cache(
+  async (zscode: string, name: string) => {
+    const zcode = zscode.slice(0, 2);
+    let chargers = await fetchChargers(zcode, zscode);
+
+    if (chargers.length === 0 && OLD_SIDO[zcode]) {
+      const oldZ = OLD_SIDO[zcode];
+      chargers = await fetchChargers(oldZ, oldZ + zscode.slice(2));
+    }
+    return summarize(name, chargers);
+  },
+  ['area-summary-v1'],
+  { revalidate: 600 },
 );

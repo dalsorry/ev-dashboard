@@ -2,7 +2,8 @@
 
 import Script from 'next/script';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Station } from '@/app/lib/ev';
+import type { RegionSummary, Station } from '@/app/lib/ev';
+import { FAVORITES, SIDO_LIST } from '@/app/lib/regions';
 
 declare global {
   interface Window {
@@ -11,8 +12,6 @@ declare global {
 }
 
 type Mode = 'fast' | 'slow' | 'all';
-type RegionData = { key: string; name: string; stations: Station[] };
-
 const MODE_LABEL: Record<Mode, string> = { fast: '급속', slow: '완속', all: '전체' };
 
 // 선택한 종류(급속/완속/전체)에 맞는 대수 계산
@@ -41,9 +40,12 @@ function buttonClass(active: boolean) {
   }`;
 }
 
-export default function StationExplorer({ regions }: { regions: RegionData[] }) {
-  const [regionKey, setRegionKey] = useState(regions[0].key);
+export default function StationExplorer() {
+  const [code, setCode] = useState(FAVORITES[0].code); // 처음엔 의왕시
   const [mode, setMode] = useState<Mode>('fast');
+  const [data, setData] = useState<RegionSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [selected, setSelected] = useState<Station | null>(null);
   const [mapReady, setMapReady] = useState(false);
   const [noRoadview, setNoRoadview] = useState(false);
@@ -54,16 +56,45 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
   const clustererRef = useRef<any>(null);
   const roadviewRef = useRef<any>(null);
 
-  const region = regions.find((r) => r.key === regionKey)!;
+  const sidoCode = code.slice(0, 2);
+  const currentSido = SIDO_LIST.find((s) => s.code === sidoCode) ?? SIDO_LIST[0];
+
+  // 지역이 바뀌면 서버(/api/stations)에서 데이터 받아오기
+  useEffect(() => {
+    let ignore = false;
+    setLoading(true);
+    setError('');
+    fetch(`/api/stations?code=${code}`)
+      .then(async (res) => {
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error ?? '불러오기 실패');
+        return json as RegionSummary;
+      })
+      .then((json) => {
+        if (!ignore) setData(json);
+      })
+      .catch((e) => {
+        if (!ignore) {
+          setData(null);
+          setError(String(e.message ?? e));
+        }
+      })
+      .finally(() => {
+        if (!ignore) setLoading(false);
+      });
+    return () => {
+      ignore = true;
+    };
+  }, [code]);
 
   // 현재 지역 + 종류에 맞는 충전소 목록 (빈자리 많은 순)
   const list = useMemo(
     () =>
-      region.stations
+      (data?.stations ?? [])
         .map((s) => ({ s, ...countsFor(s, mode) }))
         .filter((x) => x.total > 0 && x.s.lat && x.s.lng)
         .sort((a, b) => b.available - a.available || b.s.maxOutput - a.s.maxOutput),
-    [region, mode],
+    [data, mode],
   );
   const totalSum = list.reduce((n, x) => n + x.total, 0);
   const availableSum = list.reduce((n, x) => n + x.available, 0);
@@ -73,7 +104,7 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
     if (!mapReady || !mapEl.current || mapRef.current) return;
     const { kakao } = window;
     mapRef.current = new kakao.maps.Map(mapEl.current, {
-      center: new kakao.maps.LatLng(37.37, 126.85),
+      center: new kakao.maps.LatLng(37.37, 126.95),
       level: 8,
     });
     mapRef.current.addControl(new kakao.maps.ZoomControl(), kakao.maps.ControlPosition.RIGHT);
@@ -85,7 +116,7 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
     if (rvEl.current) roadviewRef.current = new kakao.maps.Roadview(rvEl.current);
   }, [mapReady]);
 
-  // ② 지역·종류가 바뀌면 마커 다시 그리기
+  // ② 데이터·종류가 바뀌면 마커 다시 그리기
   useEffect(() => {
     if (!mapRef.current) return;
     const { kakao } = window;
@@ -140,20 +171,51 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
         onReady={() => window.kakao.maps.load(() => setMapReady(true))}
       />
 
-      <h2 className="text-xl font-bold">🗺️ 충전소 지도</h2>
+      <h2 className="text-xl font-bold">🗺️ 전국 충전소 지도</h2>
 
-      {/* 지역 / 종류 선택 버튼 */}
+      {/* 즐겨찾기 4곳 */}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        {regions.map((r) => (
-          <button
-            key={r.key}
-            onClick={() => setRegionKey(r.key)}
-            className={buttonClass(r.key === regionKey)}
-          >
-            {r.name}
+        <span className="text-sm text-gray-500">⭐ 즐겨찾기</span>
+        {FAVORITES.map((f) => (
+          <button key={f.code} onClick={() => setCode(f.code)} className={buttonClass(code === f.code)}>
+            {f.label}
           </button>
         ))}
-        <span className="mx-1 h-6 w-px bg-gray-200" />
+      </div>
+
+      {/* 전국 지역 선택 */}
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <span className="text-sm text-gray-500">📍 다른 지역</span>
+        <select
+          value={sidoCode}
+          onChange={(e) => {
+            const sido = SIDO_LIST.find((s) => s.code === e.target.value);
+            if (sido) setCode(sido.sigungu[0].code);
+          }}
+          className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
+        >
+          {SIDO_LIST.map((s) => (
+            <option key={s.code} value={s.code}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+        <select
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
+        >
+          {currentSido.sigungu.map((g) => (
+            <option key={g.code} value={g.code}>
+              {g.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* 급속 / 완속 / 전체 */}
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <span className="text-sm text-gray-500">🔌 종류</span>
         {(['fast', 'slow', 'all'] as Mode[]).map((m) => (
           <button key={m} onClick={() => setMode(m)} className={buttonClass(m === mode)}>
             {MODE_LABEL[m]}
@@ -162,14 +224,29 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
       </div>
 
       <p className="mt-3 text-sm text-gray-600">
-        {region.name} {MODE_LABEL[mode]} 충전기 {totalSum}대 중{' '}
-        <b className="text-green-600">{availableSum}대</b> 사용 가능 · 충전소 {list.length}곳
-        <span className="ml-3">🟢 빈자리 있음 🔴 빈자리 없음</span>
+        {error ? (
+          <span className="text-red-600">⚠️ {error}</span>
+        ) : data ? (
+          <>
+            <b>{data.name}</b> {MODE_LABEL[mode]} 충전기 {totalSum}대 중{' '}
+            <b className="text-green-600">{availableSum}대</b> 사용 가능 · 충전소 {list.length}곳
+            <span className="ml-3">🟢 빈자리 있음 🔴 빈자리 없음</span>
+          </>
+        ) : (
+          '불러오는 중…'
+        )}
       </p>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-3">
         {/* 지도 */}
-        <div ref={mapEl} className="h-[480px] rounded-xl bg-gray-100 lg:col-span-2" />
+        <div className="relative lg:col-span-2">
+          <div ref={mapEl} className="h-[480px] rounded-xl bg-gray-100" />
+          {loading && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-white/70 text-sm font-medium text-gray-700">
+              충전소 정보를 불러오는 중… (지역에 따라 몇 초 걸려요)
+            </div>
+          )}
+        </div>
 
         {/* 상세 정보 + 로드뷰 */}
         <div className="flex flex-col gap-3">
@@ -224,9 +301,7 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
       </div>
 
       {/* 목록 */}
-      <h3 className="mt-6 mb-2 font-semibold">
-        {MODE_LABEL[mode]} 빈자리 많은 충전소 TOP 20
-      </h3>
+      <h3 className="mt-6 mb-2 font-semibold">{MODE_LABEL[mode]} 빈자리 많은 충전소 TOP 20</h3>
       <ul className="divide-y divide-gray-100 rounded-xl border border-gray-200">
         {list.slice(0, 20).map(({ s, total, available }) => (
           <li key={s.statId}>
@@ -250,6 +325,9 @@ export default function StationExplorer({ regions }: { regions: RegionData[] }) 
             </button>
           </li>
         ))}
+        {!loading && list.length === 0 && (
+          <li className="p-3 text-sm text-gray-500">이 지역에는 해당 종류의 충전기 정보가 없어요.</li>
+        )}
       </ul>
     </section>
   );
