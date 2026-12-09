@@ -1,4 +1,5 @@
 import { getRegionSummary, type RegionSummary } from '@/app/lib/ev';
+import StationExplorer from '@/app/components/StationExplorer';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,12 +21,6 @@ function StatCard({
 }
 
 function RegionSection({ data }: { data: RegionSummary }) {
-  // 지금 비어 있는 급속충전기가 많은 충전소 TOP 10
-  const fastNow = data.stations
-    .filter((s) => s.fastAvailable > 0)
-    .sort((a, b) => b.fastAvailable - a.fastAvailable || b.maxOutput - a.maxOutput)
-    .slice(0, 10);
-
   const active = data.available + data.charging;
   const usage = active > 0 ? Math.round((data.charging / active) * 100) : 0;
 
@@ -53,27 +48,6 @@ function RegionSection({ data }: { data: RegionSummary }) {
         <b className="text-green-600">{data.fastAvailable}대</b> 사용 가능 · 고장/점검{' '}
         {data.unavailable}대
       </p>
-
-      <h3 className="mt-5 mb-2 font-semibold">⚡ 지금 비어 있는 급속충전소</h3>
-      <ul className="divide-y rounded-xl bg-white">
-        {fastNow.map((s) => (
-          <li key={s.statId} className="flex items-center justify-between p-3">
-            <div className="min-w-0">
-              <p className="truncate font-medium">{s.statNm}</p>
-              <p className="truncate text-xs text-gray-500">{s.addr}</p>
-            </div>
-            <div className="ml-3 shrink-0 text-right">
-              <p className="font-bold text-green-600">
-                {s.fastAvailable} / {s.fastTotal}대
-              </p>
-              <p className="text-xs text-gray-500">최대 {s.maxOutput}kW</p>
-            </div>
-          </li>
-        ))}
-        {fastNow.length === 0 && (
-          <li className="p-3 text-sm text-gray-500">지금 비어 있는 급속충전기가 없어요.</li>
-        )}
-      </ul>
     </section>
   );
 }
@@ -91,10 +65,18 @@ export default async function Home() {
       <p className="mt-1 mb-6 text-sm text-gray-500">
         학교(의왕)와 집(시흥) 주변 충전기 상태 · 공공데이터포털 환경부 API
       </p>
+
       <div className="grid gap-6 lg:grid-cols-2">
         <RegionSection data={uiwang} />
         <RegionSection data={siheung} />
       </div>
+
+      <StationExplorer
+        regions={[
+          { key: 'uiwang', name: uiwang.name, stations: uiwang.stations },
+          { key: 'siheung', name: siheung.name, stations: siheung.stations },
+        ]}
+      />
     </main>
   );
 }
