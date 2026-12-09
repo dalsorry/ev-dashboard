@@ -1,0 +1,158 @@
+import { unstable_cache } from 'next/cache';
+
+// API가 돌려주는 충전기 1대 정보 (필요한 항목만)
+type Charger = {
+  statNm: string;
+  statId: string;
+  chgerType: string;
+  addr: string;
+  lat: string;
+  lng: string;
+  useTime: string;
+  busiNm: string;
+  stat: string;
+  output: string;
+  parkingFree: string;
+  delYn: string;
+};
+
+// 충전소 1곳 요약 (충전기 여러 대를 묶음)
+export type Station = {
+  statId: string;
+  statNm: string;
+  addr: string;
+  lat: number;
+  lng: number;
+  useTime: string;
+  busiNm: string;
+  parkingFree: boolean;
+  total: number;
+  available: number;
+  charging: number;
+  fastTotal: number;
+  fastAvailable: number;
+  maxOutput: number;
+};
+
+// 지역 전체 요약
+export type RegionSummary = {
+  name: string;
+  fetchedAt: string;
+  total: number;
+  available: number;
+  charging: number;
+  unavailable: number;
+  unknown: number;
+  fastTotal: number;
+  fastAvailable: number;
+  stations: Station[];
+};
+
+export const REGIONS = {
+  uiwang: { name: '의왕시', zcode: '41', zscode: '41430' },
+  siheung: { name: '시흥시', zcode: '41', zscode: '41390' },
+} as const;
+export type RegionKey = keyof typeof REGIONS;
+
+// 완속 충전기 타입 (02: AC완속, 08: DC콤보 완속) → 나머지는 급속
+const SLOW_TYPES = ['02', '08'];
+
+// 공공데이터포털 API 호출
+async function fetchChargers(zcode: string, zscode: string): Promise<Charger[]> {
+  const params = new URLSearchParams({
+    serviceKey: process.env.EV_API_KEY ?? '',
+    pageNo: '1',
+    numOfRows: '9999',
+    zcode,
+    zscode,
+    dataType: 'JSON',
+  });
+  const res = await fetch(
+    `https://apis.data.go.kr/B552584/EvCharger/getChargerInfo?${params}`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw new Error(`충전소 API 오류 (${res.status})`);
+  const json = await res.json();
+  if (json.resultCode && json.resultCode !== '00') {
+    throw new Error(`충전소 API 오류: ${json.resultMsg}`);
+  }
+  return json.items?.item ?? [];
+}
+
+// 충전기 목록 → 충전소별 / 지역 전체 요약
+function summarize(name: string, chargers: Charger[]): RegionSummary {
+  const stations = new Map<string, Station>();
+  const sum = {
+    total: 0, available: 0, charging: 0, unavailable: 0, unknown: 0,
+    fastTotal: 0, fastAvailable: 0,
+  };
+
+  for (const c of chargers) {
+    if (c.delYn === 'Y') continue; // 삭제된 충전기 제외
+
+    let st = stations.get(c.statId);
+    if (!st) {
+      st = {
+        statId: c.statId,
+        statNm: c.statNm,
+        addr: c.addr,
+        lat: Number(c.lat),
+        lng: Number(c.lng),
+        useTime: c.useTime,
+        busiNm: c.busiNm,
+        parkingFree: c.parkingFree === 'Y',
+        total: 0, available: 0, charging: 0,
+        fastTotal: 0, fastAvailable: 0, maxOutput: 0,
+      };
+      stations.set(c.statId, st);
+    }
+
+    // 급속 판단: 출력(kW) 정보가 있으면 50kW 이상을 급속으로,
+    // 출력 정보가 없으면 충전기 타입으로 판단
+    const out = Number(c.output) || 0;
+    const fast = out > 0 ? out >= 50 : !SLOW_TYPES.includes(c.chgerType);
+
+    st.total++;
+    sum.total++;
+
+    if (c.stat === '2') {          // 사용 가능
+      st.available++;
+      sum.available++;
+    } else if (c.stat === '3') {   // 충전 중
+      st.charging++;
+      sum.charging++;
+    } else if (['1', '4', '5'].includes(c.stat)) { // 통신이상·운영중지·점검중
+      sum.unavailable++;
+    } else {                       // 상태 미확인
+      sum.unknown++;
+    }
+
+    if (fast) {
+      st.fastTotal++;
+      sum.fastTotal++;
+      if (c.stat === '2') {
+        st.fastAvailable++;
+        sum.fastAvailable++;
+      }
+    }
+    st.maxOutput = Math.max(st.maxOutput, out);
+  }
+
+  return {
+    name,
+    fetchedAt: new Date().toISOString(),
+    ...sum,
+    stations: [...stations.values()],
+  };
+}
+
+// 5분(300초) 동안은 저장된 결과를 재사용 → 하루 호출 한도(1000회) 보호
+export const getRegionSummary = unstable_cache(
+  async (key: RegionKey) => {
+    const r = REGIONS[key];
+    const chargers = await fetchChargers(r.zcode, r.zscode);
+    return summarize(r.name, chargers);
+  },
+  ['region-summary-v2'],
+  { revalidate: 300 },
+);
