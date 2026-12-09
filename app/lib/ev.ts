@@ -48,35 +48,50 @@ export type RegionSummary = {
   stations: Station[];
 };
 
+// 혼잡도 데이터를 쌓는 4개 지역
 export const REGIONS = {
   uiwang: { name: '의왕시', zcode: '41', zscode: '41430' },
   siheung: { name: '시흥시', zcode: '41', zscode: '41390' },
+  yeonsu: { name: '인천 연수구(송도)', zcode: '28', zscode: '28185' },
+  gangnam: { name: '서울 강남구', zcode: '11', zscode: '11680' },
 } as const;
 export type RegionKey = keyof typeof REGIONS;
 
-// 완속 충전기 타입 (02: AC완속, 08: DC콤보 완속) → 나머지는 급속
+// 완속 충전기 타입 (02: AC완속, 08: DC콤보 완속)
 const SLOW_TYPES = ['02', '08'];
+const PAGE_SIZE = 9999;
 
-// 공공데이터포털 API 호출
+// 공공데이터포털 API 호출 (많으면 여러 페이지로 나눠 받기)
 async function fetchChargers(zcode: string, zscode: string): Promise<Charger[]> {
-  const params = new URLSearchParams({
-    serviceKey: process.env.EV_API_KEY ?? '',
-    pageNo: '1',
-    numOfRows: '9999',
-    zcode,
-    zscode,
-    dataType: 'JSON',
-  });
-  const res = await fetch(
-    `https://apis.data.go.kr/B552584/EvCharger/getChargerInfo?${params}`,
-    { cache: 'no-store' },
-  );
-  if (!res.ok) throw new Error(`충전소 API 오류 (${res.status})`);
-  const json = await res.json();
-  if (json.resultCode && json.resultCode !== '00') {
-    throw new Error(`충전소 API 오류: ${json.resultMsg}`);
+  const all: Charger[] = [];
+
+  for (let page = 1; page <= 5; page++) {
+    const params = new URLSearchParams({
+      serviceKey: process.env.EV_API_KEY ?? '',
+      pageNo: String(page),
+      numOfRows: String(PAGE_SIZE),
+      zcode,
+      zscode,
+      dataType: 'JSON',
+    });
+    const res = await fetch(
+      `https://apis.data.go.kr/B552584/EvCharger/getChargerInfo?${params}`,
+      { cache: 'no-store' },
+    );
+    if (!res.ok) throw new Error(`충전소 API 오류 (${res.status})`);
+    const json = await res.json();
+    if (json.resultCode && json.resultCode !== '00') {
+      throw new Error(`충전소 API 오류: ${json.resultMsg}`);
+    }
+
+    const items: Charger[] = json.items?.item ?? [];
+    all.push(...items);
+
+    const totalCount = Number(json.totalCount) || 0;
+    if (items.length < PAGE_SIZE || all.length >= totalCount) break;
   }
-  return json.items?.item ?? [];
+
+  return all;
 }
 
 // 충전기 목록 → 충전소별 / 지역 전체 요약
@@ -107,8 +122,7 @@ function summarize(name: string, chargers: Charger[]): RegionSummary {
       stations.set(c.statId, st);
     }
 
-    // 급속 판단: 출력(kW) 정보가 있으면 50kW 이상을 급속으로,
-    // 출력 정보가 없으면 충전기 타입으로 판단
+    // 급속 판단: 출력(kW)이 있으면 50kW 이상, 없으면 충전기 타입으로
     const out = Number(c.output) || 0;
     const fast = out > 0 ? out >= 50 : !SLOW_TYPES.includes(c.chgerType);
 
@@ -146,13 +160,16 @@ function summarize(name: string, chargers: Charger[]): RegionSummary {
   };
 }
 
-// 5분(300초) 동안은 저장된 결과를 재사용 → 하루 호출 한도(1000회) 보호
+// 캐시 없이 바로 받아오기 (DB 저장용)
+export async function getFreshSummary(key: RegionKey) {
+  const r = REGIONS[key];
+  const chargers = await fetchChargers(r.zcode, r.zscode);
+  return summarize(r.name, chargers);
+}
+
+// 화면용: 5분(300초) 동안은 저장된 결과 재사용 → 하루 호출 한도 보호
 export const getRegionSummary = unstable_cache(
-  async (key: RegionKey) => {
-    const r = REGIONS[key];
-    const chargers = await fetchChargers(r.zcode, r.zscode);
-    return summarize(r.name, chargers);
-  },
-  ['region-summary-v2'],
+  async (key: RegionKey) => getFreshSummary(key),
+  ['region-summary-v3'],
   { revalidate: 300 },
 );

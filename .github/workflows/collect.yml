@@ -1,0 +1,16 @@
+name: Collect EV charger data
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'   # 15분마다 실행
+  workflow_dispatch:          # 수동 실행 버튼
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call collect API
+        run: |
+          curl -sS --fail --max-time 90 \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            https://ev-dashboard-theta-one.vercel.app/api/collect
