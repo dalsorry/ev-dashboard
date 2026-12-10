@@ -3,7 +3,7 @@
 import Script from 'next/script';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RegionSummary, Station } from '@/app/lib/ev';
-import { FAVORITES, SIDO_LIST } from '@/app/lib/regions';
+import { FAVORITES, SIDO_LIST, findSigungu } from '@/app/lib/regions';
 
 declare global {
   interface Window {
@@ -12,7 +12,11 @@ declare global {
 }
 
 type Mode = 'fast' | 'slow' | 'all';
+type Fav = { code: string; label: string };
+
 const MODE_LABEL: Record<Mode, string> = { fast: '급속', slow: '완속', all: '전체' };
+const FAV_KEY = 'ev-favorites';
+const MAX_FAV = 8;
 
 // 선택한 종류(급속/완속/전체)에 맞는 대수 계산
 function countsFor(s: Station, mode: Mode) {
@@ -40,8 +44,18 @@ function buttonClass(active: boolean) {
   }`;
 }
 
+// 즐겨찾기 버튼에 보일 이름 (중구·서구처럼 겹치는 이름은 시·도를 붙임)
+function favLabel(code: string) {
+  const found = findSigungu(code);
+  if (!found) return code;
+  const name = found.sigungu.name;
+  const dup = SIDO_LIST.filter((s) => s.sigungu.some((g) => g.name === name)).length > 1;
+  return dup ? `${found.sido.name} ${name}` : name;
+}
+
 export default function StationExplorer() {
-  const [code, setCode] = useState(FAVORITES[0].code); // 처음엔 의왕시
+  const [favorites, setFavorites] = useState<Fav[]>(FAVORITES);
+  const [code, setCode] = useState(FAVORITES[0].code);
   const [mode, setMode] = useState<Mode>('fast');
   const [data, setData] = useState<RegionSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -55,11 +69,44 @@ export default function StationExplorer() {
   const mapRef = useRef<any>(null);
   const clustererRef = useRef<any>(null);
   const roadviewRef = useRef<any>(null);
+  const rvTargetRef = useRef<{ lat: number; lng: number; name: string } | null>(null);
+  const rvItemsRef = useRef<any[]>([]);
 
   const sidoCode = code.slice(0, 2);
   const currentSido = SIDO_LIST.find((s) => s.code === sidoCode) ?? SIDO_LIST[0];
+  const isFav = favorites.some((f) => f.code === code);
 
-  // 지역이 바뀌면 서버(/api/stations)에서 데이터 받아오기
+  // ── 즐겨찾기: 브라우저에 저장된 목록 불러오기 ──
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(FAV_KEY);
+      if (saved) {
+        const parsed: Fav[] = JSON.parse(saved);
+        if (Array.isArray(parsed)) setFavorites(parsed.filter((f) => findSigungu(f.code)));
+      }
+    } catch {
+      // 저장소를 못 쓰는 환경이면 기본 즐겨찾기 사용
+    }
+  }, []);
+
+  function saveFavorites(next: Fav[]) {
+    setFavorites(next);
+    try {
+      localStorage.setItem(FAV_KEY, JSON.stringify(next));
+    } catch {
+      // 저장 실패해도 화면에는 반영
+    }
+  }
+
+  function toggleFavorite() {
+    if (isFav) {
+      saveFavorites(favorites.filter((f) => f.code !== code));
+    } else if (favorites.length < MAX_FAV) {
+      saveFavorites([...favorites, { code, label: favLabel(code) }]);
+    }
+  }
+
+  // ── 지역이 바뀌면 서버(/api/stations)에서 데이터 받아오기 ──
   useEffect(() => {
     let ignore = false;
     setLoading(true);
@@ -99,7 +146,7 @@ export default function StationExplorer() {
   const totalSum = list.reduce((n, x) => n + x.total, 0);
   const availableSum = list.reduce((n, x) => n + x.available, 0);
 
-  // ① 지도 처음 만들기
+  // ── ① 지도·로드뷰 처음 만들기 ──
   useEffect(() => {
     if (!mapReady || !mapEl.current || mapRef.current) return;
     const { kakao } = window;
@@ -113,10 +160,42 @@ export default function StationExplorer() {
       averageCenter: true,
       minLevel: 5,
     });
-    if (rvEl.current) roadviewRef.current = new kakao.maps.Roadview(rvEl.current);
+
+    if (!rvEl.current) return;
+    const rv = new kakao.maps.Roadview(rvEl.current);
+    roadviewRef.current = rv;
+
+    // 로드뷰에 충전소 마커 + 이름표를 올리고, 카메라를 충전소 쪽으로 돌리기
+    const placeTarget = () => {
+      const target = rvTargetRef.current;
+      if (!target) return;
+      try {
+        rvItemsRef.current.forEach((item) => item.setMap(null));
+        rvItemsRef.current = [];
+
+        const pos = new kakao.maps.LatLng(target.lat, target.lng);
+        const marker = new kakao.maps.Marker({ position: pos });
+        marker.setMap(rv);
+
+        const label = new kakao.maps.InfoWindow({
+          position: pos,
+          content: `<div style="padding:4px 8px;font-size:13px;font-weight:600;white-space:nowrap;">⚡ ${target.name}</div>`,
+        });
+        label.open(rv, marker);
+        rvItemsRef.current = [marker, label];
+
+        const viewpoint = rv.getProjection().viewpointFromCoords(marker.getPosition(), marker.getAltitude());
+        rv.setViewpoint(viewpoint);
+      } catch {
+        // 로드뷰가 아직 준비 중이면 다음 이벤트에서 다시 시도
+      }
+    };
+    kakao.maps.event.addListener(rv, 'init', placeTarget);
+    kakao.maps.event.addListener(rv, 'panoid_changed', () => setTimeout(placeTarget, 300));
+    (rv as any)._placeTarget = placeTarget;
   }, [mapReady]);
 
-  // ② 데이터·종류가 바뀌면 마커 다시 그리기
+  // ── ② 데이터·종류가 바뀌면 마커 다시 그리기 ──
   useEffect(() => {
     if (!mapRef.current) return;
     const { kakao } = window;
@@ -142,7 +221,7 @@ export default function StationExplorer() {
     setSelected(null);
   }, [list, mapReady]);
 
-  // ③ 충전소를 선택하면 확대 + 로드뷰(거리 사진)
+  // ── ③ 충전소를 선택하면 지도 확대 + 로드뷰 ──
   useEffect(() => {
     if (!selected || !mapRef.current) return;
     const { kakao } = window;
@@ -151,13 +230,18 @@ export default function StationExplorer() {
     mapRef.current.panTo(pos);
 
     setNoRoadview(false);
+    rvTargetRef.current = { lat: selected.lat, lng: selected.lng, name: selected.statNm };
+
     new kakao.maps.RoadviewClient().getNearestPanoId(pos, 100, (panoId: number | null) => {
-      if (panoId === null) {
+      const rv = roadviewRef.current;
+      if (panoId === null || !rv) {
         setNoRoadview(true);
         return;
       }
-      roadviewRef.current?.setPanoId(panoId, pos);
-      roadviewRef.current?.relayout();
+      rv.setPanoId(panoId, pos);
+      rv.relayout();
+      // 같은 위치를 다시 고른 경우에도 마커가 보이도록 한 번 더 시도
+      setTimeout(() => rv._placeTarget?.(), 800);
     });
   }, [selected]);
 
@@ -173,19 +257,42 @@ export default function StationExplorer() {
 
       <h2 className="text-xl font-bold">🗺️ 전국 충전소 지도</h2>
 
-      {/* 즐겨찾기 4곳 */}
+      {/* 즐겨찾기 (사용자가 직접 추가·삭제) */}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <span className="text-sm text-gray-500">⭐ 즐겨찾기</span>
-        {FAVORITES.map((f) => (
-          <button key={f.code} onClick={() => setCode(f.code)} className={buttonClass(code === f.code)}>
-            {f.label}
-          </button>
+        {favorites.map((f) => (
+          <span
+            key={f.code}
+            className={`flex items-center rounded-full text-sm font-medium ${
+              code === f.code ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700'
+            }`}
+          >
+            <button onClick={() => setCode(f.code)} className="py-1.5 pr-1 pl-4">
+              {f.label}
+            </button>
+            <button
+              onClick={() => saveFavorites(favorites.filter((x) => x.code !== f.code))}
+              className="py-1.5 pr-3 pl-1 opacity-60 hover:opacity-100"
+              aria-label={`${f.label} 즐겨찾기 삭제`}
+            >
+              ×
+            </button>
+          </span>
         ))}
+        {favorites.length === 0 && (
+          <span className="text-sm text-gray-400">아래에서 지역을 고르고 ☆를 눌러 추가하세요</span>
+        )}
+        <button
+          onClick={() => saveFavorites(FAVORITES)}
+          className="ml-1 text-xs text-gray-400 underline hover:text-gray-600"
+        >
+          기본값으로
+        </button>
       </div>
 
       {/* 전국 지역 선택 */}
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <span className="text-sm text-gray-500">📍 다른 지역</span>
+        <span className="text-sm text-gray-500">📍 지역 선택</span>
         <select
           value={sidoCode}
           onChange={(e) => {
@@ -211,6 +318,17 @@ export default function StationExplorer() {
             </option>
           ))}
         </select>
+        <button
+          onClick={toggleFavorite}
+          disabled={!isFav && favorites.length >= MAX_FAV}
+          className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition disabled:opacity-40 ${
+            isFav
+              ? 'border-yellow-400 bg-yellow-50 text-yellow-700'
+              : 'border-gray-300 text-gray-700 hover:bg-gray-50'
+          }`}
+        >
+          {isFav ? '★ 즐겨찾기됨 (해제)' : '☆ 즐겨찾기 추가'}
+        </button>
       </div>
 
       {/* 급속 / 완속 / 전체 */}
@@ -248,16 +366,23 @@ export default function StationExplorer() {
           )}
         </div>
 
-        {/* 상세 정보 + 로드뷰 */}
+        {/* 로드뷰 + 상세 정보 */}
         <div className="flex flex-col gap-3">
-          <div className="relative h-56 overflow-hidden rounded-xl bg-gray-100">
-            <div ref={rvEl} className="h-full w-full" />
-            {(!selected || noRoadview) && (
-              <div className="absolute inset-0 flex items-center justify-center bg-gray-100 p-4 text-center text-sm text-gray-500">
-                {!selected
-                  ? '지도나 목록에서 충전소를 누르면 거리 사진(로드뷰)이 나와요'
-                  : '이 위치는 로드뷰 사진이 없어요'}
-              </div>
+          <div>
+            <div className="relative h-60 overflow-hidden rounded-xl bg-gray-100">
+              <div ref={rvEl} className="h-full w-full" />
+              {(!selected || noRoadview) && (
+                <div className="absolute inset-0 flex items-center justify-center bg-gray-100 p-4 text-center text-sm text-gray-500">
+                  {!selected
+                    ? '지도나 목록에서 충전소를 누르면 거리 사진(로드뷰)이 나와요'
+                    : '이 위치는 로드뷰 사진이 없어요'}
+                </div>
+              )}
+            </div>
+            {selected && !noRoadview && (
+              <p className="mt-1 text-xs text-gray-500">
+                📍 마커와 ⚡ 이름표가 충전소 위치예요. 지하·실내 주차장은 거리 사진에서 안 보일 수 있어요.
+              </p>
             )}
           </div>
 

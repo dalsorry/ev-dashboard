@@ -1,0 +1,28 @@
+name: Full sync (전국 충전기 정보)
+
+on:
+  workflow_dispatch:          # 수동 실행 버튼
+  schedule:
+    - cron: '0 18 * * *'      # 매일 새벽 3시 (한국 시간)
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Sync every sido page by page
+        env:
+          SECRET: ${{ secrets.CRON_SECRET }}
+          BASE_URL: https://ev-dashboard-theta-one.vercel.app
+        run: |
+          for z in 11 12 26 27 28 30 31 36 41 43 44 47 48 50 51 52; do
+            page=1
+            while [ $page -le 20 ]; do
+              res=$(curl -sS --fail --retry 2 --max-time 120 \
+                -H "Authorization: Bearer $SECRET" \
+                "$BASE_URL/api/sync/full?zcode=$z&page=$page") || { echo "실패: $z page $page"; break; }
+              echo "$res"
+              echo "$res" | grep -q '"hasMore":true' || break
+              page=$((page+1))
+            done
+          done
