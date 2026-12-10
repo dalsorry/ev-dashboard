@@ -2,7 +2,7 @@
 
 import Script from 'next/script';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { RegionSummary, Station } from '@/app/lib/ev';
+import type { AreaSummary, StationDetail } from '@/app/lib/area';
 import { FAVORITES, SIDO_LIST, findSigungu } from '@/app/lib/regions';
 
 declare global {
@@ -13,18 +13,50 @@ declare global {
 
 type Mode = 'fast' | 'slow' | 'all';
 type Fav = { code: string; label: string };
+type AreaLatest = {
+  zscode: string;
+  collected_at: string;
+  total: number;
+  available: number;
+  charging: number;
+  unavailable: number;
+  fast_total: number;
+  fast_available: number;
+};
 
 const MODE_LABEL: Record<Mode, string> = { fast: '급속', slow: '완속', all: '전체' };
 const FAV_KEY = 'ev-favorites';
 const MAX_FAV = 8;
 
-// 선택한 종류(급속/완속/전체)에 맞는 대수 계산
-function countsFor(s: Station, mode: Mode) {
+// ───────── 도우미 함수 ─────────
+
+// 선택한 종류(급속/완속/전체)에 맞는 대수
+function countsFor(s: StationDetail, mode: Mode) {
   if (mode === 'fast') return { total: s.fastTotal, available: s.fastAvailable };
   if (mode === 'slow') {
     return { total: s.total - s.fastTotal, available: s.available - s.fastAvailable };
   }
   return { total: s.total, available: s.available };
+}
+
+// 지상/지하 표시 (floorType: F 지상, B 지하)
+function floorLabel(s: StationDetail) {
+  const n = Number(s.floorNum) || 0;
+  if (s.floorType === 'B') return n ? `지하 ${n}층` : '지하';
+  if (s.floorType === 'F') return n > 1 ? `지상 ${n}층` : '지상';
+  return '';
+}
+
+// 로드뷰 아래 안내 문구
+function locationGuide(s: StationDetail) {
+  const n = Number(s.floorNum) || 0;
+  if (s.floorType === 'B') {
+    return `이 충전기는 지하${n ? ` ${n}층` : ''} 주차장에 있어서 거리 사진에는 보이지 않아요. 마커가 가리키는 건물의 지하주차장 입구로 들어가세요.`;
+  }
+  if (s.floorType === 'F' && n > 1) {
+    return `이 충전기는 건물(주차타워) ${n}층에 있어요. 마커가 가리키는 건물로 들어가세요.`;
+  }
+  return '마커와 ⚡ 이름표가 충전소 위치예요. 주차장 안쪽이나 건물 뒤편에 있으면 거리 사진에서 잘 안 보일 수 있어요.';
 }
 
 // 색깔 동그라미 마커 이미지
@@ -44,7 +76,7 @@ function buttonClass(active: boolean) {
   }`;
 }
 
-// 즐겨찾기 버튼에 보일 이름 (중구·서구처럼 겹치는 이름은 시·도를 붙임)
+// 즐겨찾기 이름 (중구·서구처럼 겹치는 이름은 시·도를 붙임)
 function favLabel(code: string) {
   const found = findSigungu(code);
   if (!found) return code;
@@ -53,14 +85,75 @@ function favLabel(code: string) {
   return dup ? `${found.sido.name} ${name}` : name;
 }
 
+function timeText(iso: string) {
+  return new Date(iso).toLocaleTimeString('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+// ───────── 즐겨찾기 지역 카드 ─────────
+function AreaCard({
+  label,
+  a,
+  active,
+  onClick,
+}: {
+  label: string;
+  a?: AreaLatest;
+  active: boolean;
+  onClick: () => void;
+}) {
+  const busy = a ? a.available + a.charging : 0;
+  const usage = a && busy > 0 ? Math.round((a.charging / busy) * 100) : null;
+
+  return (
+    <button
+      onClick={onClick}
+      className={`rounded-2xl bg-white p-4 text-left shadow-sm transition hover:shadow-md ${
+        active ? 'ring-2 ring-blue-500' : ''
+      }`}
+    >
+      <div className="flex items-baseline justify-between">
+        <p className="font-bold">{label}</p>
+        <p className="text-xl font-bold text-orange-500">{usage === null ? '-' : `${usage}%`}</p>
+      </div>
+      <p className="text-xs text-gray-500">현재 사용률</p>
+      {a ? (
+        <>
+          <div className="mt-2 grid grid-cols-2 gap-2 text-sm">
+            <div className="rounded-lg bg-blue-50 p-2">
+              <p className="text-xs text-gray-500">충전 중</p>
+              <p className="font-bold text-blue-600">{a.charging.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg bg-green-50 p-2">
+              <p className="text-xs text-gray-500">사용 가능</p>
+              <p className="font-bold text-green-600">{a.available.toLocaleString()}</p>
+            </div>
+          </div>
+          <p className="mt-2 text-xs text-gray-600">
+            ⚡ 급속 <b className="text-green-600">{a.fast_available}</b> / {a.fast_total}대 사용 가능
+          </p>
+          <p className="mt-0.5 text-xs text-gray-400">{timeText(a.collected_at)} 기준</p>
+        </>
+      ) : (
+        <p className="mt-2 text-xs text-gray-400">데이터 수집 중…</p>
+      )}
+    </button>
+  );
+}
+
+// ───────── 메인 컴포넌트 ─────────
 export default function StationExplorer() {
   const [favorites, setFavorites] = useState<Fav[]>(FAVORITES);
+  const [cards, setCards] = useState<Record<string, AreaLatest>>({});
   const [code, setCode] = useState(FAVORITES[0].code);
   const [mode, setMode] = useState<Mode>('fast');
-  const [data, setData] = useState<RegionSummary | null>(null);
+  const [data, setData] = useState<AreaSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [selected, setSelected] = useState<Station | null>(null);
+  const [selected, setSelected] = useState<StationDetail | null>(null);
   const [mapReady, setMapReady] = useState(false);
   const [noRoadview, setNoRoadview] = useState(false);
 
@@ -69,7 +162,7 @@ export default function StationExplorer() {
   const mapRef = useRef<any>(null);
   const clustererRef = useRef<any>(null);
   const roadviewRef = useRef<any>(null);
-  const rvTargetRef = useRef<{ lat: number; lng: number; name: string } | null>(null);
+  const rvTargetRef = useRef<{ lat: number; lng: number; label: string } | null>(null);
   const rvItemsRef = useRef<any[]>([]);
 
   const sidoCode = code.slice(0, 2);
@@ -106,7 +199,32 @@ export default function StationExplorer() {
     }
   }
 
-  // ── 지역이 바뀌면 서버(/api/stations)에서 데이터 받아오기 ──
+  // ── 즐겨찾기 카드 데이터 (5분마다 새로고침) ──
+  useEffect(() => {
+    if (favorites.length === 0) {
+      setCards({});
+      return;
+    }
+    let ignore = false; // 즐겨찾기가 바뀌면 이전 요청의 늦은 응답은 무시
+    const codes = favorites.map((f) => f.code).join(',');
+    const load = () =>
+      fetch(`/api/areas?codes=${codes}`)
+        .then((res) => res.json())
+        .then((rows: AreaLatest[]) => {
+          if (!ignore && Array.isArray(rows)) {
+            setCards(Object.fromEntries(rows.map((r) => [r.zscode, r])));
+          }
+        })
+        .catch(() => {});
+    load();
+    const timer = setInterval(load, 5 * 60 * 1000);
+    return () => {
+      ignore = true;
+      clearInterval(timer);
+    };
+  }, [favorites]);
+
+  // ── 지역이 바뀌면 충전소 목록 받아오기 ──
   useEffect(() => {
     let ignore = false;
     setLoading(true);
@@ -115,7 +233,7 @@ export default function StationExplorer() {
       .then(async (res) => {
         const json = await res.json();
         if (!res.ok) throw new Error(json.error ?? '불러오기 실패');
-        return json as RegionSummary;
+        return json as AreaSummary;
       })
       .then((json) => {
         if (!ignore) setData(json);
@@ -165,7 +283,7 @@ export default function StationExplorer() {
     const rv = new kakao.maps.Roadview(rvEl.current);
     roadviewRef.current = rv;
 
-    // 로드뷰에 충전소 마커 + 이름표를 올리고, 카메라를 충전소 쪽으로 돌리기
+    // 로드뷰에 충전소 마커 + 이름표, 카메라를 충전소 쪽으로
     const placeTarget = () => {
       const target = rvTargetRef.current;
       if (!target) return;
@@ -179,7 +297,7 @@ export default function StationExplorer() {
 
         const label = new kakao.maps.InfoWindow({
           position: pos,
-          content: `<div style="padding:4px 8px;font-size:13px;font-weight:600;white-space:nowrap;">⚡ ${target.name}</div>`,
+          content: `<div style="padding:4px 8px;font-size:13px;font-weight:600;white-space:nowrap;">${target.label}</div>`,
         });
         label.open(rv, marker);
         rvItemsRef.current = [marker, label];
@@ -192,7 +310,7 @@ export default function StationExplorer() {
     };
     kakao.maps.event.addListener(rv, 'init', placeTarget);
     kakao.maps.event.addListener(rv, 'panoid_changed', () => setTimeout(placeTarget, 300));
-    (rv as any)._placeTarget = placeTarget;
+    rv._placeTarget = placeTarget;
   }, [mapReady]);
 
   // ── ② 데이터·종류가 바뀌면 마커 다시 그리기 ──
@@ -230,7 +348,12 @@ export default function StationExplorer() {
     mapRef.current.panTo(pos);
 
     setNoRoadview(false);
-    rvTargetRef.current = { lat: selected.lat, lng: selected.lng, name: selected.statNm };
+    const floor = floorLabel(selected);
+    rvTargetRef.current = {
+      lat: selected.lat,
+      lng: selected.lng,
+      label: `⚡ ${selected.statNm}${floor ? ` (${floor})` : ''}`,
+    };
 
     new kakao.maps.RoadviewClient().getNearestPanoId(pos, 100, (panoId: number | null) => {
       const rv = roadviewRef.current;
@@ -240,220 +363,285 @@ export default function StationExplorer() {
       }
       rv.setPanoId(panoId, pos);
       rv.relayout();
-      // 같은 위치를 다시 고른 경우에도 마커가 보이도록 한 번 더 시도
       setTimeout(() => rv._placeTarget?.(), 800);
     });
   }, [selected]);
 
   const sel = selected ? countsFor(selected, mode) : null;
+  const selFloor = selected ? floorLabel(selected) : '';
+  const selDetail = selected ? [selected.addrDetail, selected.location].filter(Boolean).join(' · ') : '';
 
   return (
-    <section className="mt-8 rounded-2xl bg-white p-5 shadow-sm">
+    <>
       <Script
         src={`https://dapi.kakao.com/v2/maps/sdk.js?appkey=${process.env.NEXT_PUBLIC_KAKAO_MAP_KEY}&autoload=false&libraries=clusterer`}
         strategy="afterInteractive"
         onReady={() => window.kakao.maps.load(() => setMapReady(true))}
       />
 
-      <h2 className="text-xl font-bold">🗺️ 전국 충전소 지도</h2>
-
-      {/* 즐겨찾기 (사용자가 직접 추가·삭제) */}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <span className="text-sm text-gray-500">⭐ 즐겨찾기</span>
-        {favorites.map((f) => (
-          <span
-            key={f.code}
-            className={`flex items-center rounded-full text-sm font-medium ${
-              code === f.code ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700'
-            }`}
+      {/* ── 즐겨찾기 지역 카드 ── */}
+      <section>
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <h2 className="text-lg font-bold">⭐ 내 즐겨찾기 지역</h2>
+          <span className="text-xs text-gray-500">카드를 누르면 지도가 그 지역으로 이동해요</span>
+          <button
+            onClick={() => saveFavorites(FAVORITES)}
+            className="ml-auto text-xs text-gray-400 underline hover:text-gray-600"
           >
-            <button onClick={() => setCode(f.code)} className="py-1.5 pr-1 pl-4">
-              {f.label}
-            </button>
-            <button
-              onClick={() => saveFavorites(favorites.filter((x) => x.code !== f.code))}
-              className="py-1.5 pr-3 pl-1 opacity-60 hover:opacity-100"
-              aria-label={`${f.label} 즐겨찾기 삭제`}
-            >
-              ×
-            </button>
-          </span>
-        ))}
-        {favorites.length === 0 && (
-          <span className="text-sm text-gray-400">아래에서 지역을 고르고 ☆를 눌러 추가하세요</span>
-        )}
-        <button
-          onClick={() => saveFavorites(FAVORITES)}
-          className="ml-1 text-xs text-gray-400 underline hover:text-gray-600"
-        >
-          기본값으로
-        </button>
-      </div>
-
-      {/* 전국 지역 선택 */}
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <span className="text-sm text-gray-500">📍 지역 선택</span>
-        <select
-          value={sidoCode}
-          onChange={(e) => {
-            const sido = SIDO_LIST.find((s) => s.code === e.target.value);
-            if (sido) setCode(sido.sigungu[0].code);
-          }}
-          className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
-        >
-          {SIDO_LIST.map((s) => (
-            <option key={s.code} value={s.code}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <select
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
-          className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
-        >
-          {currentSido.sigungu.map((g) => (
-            <option key={g.code} value={g.code}>
-              {g.name}
-            </option>
-          ))}
-        </select>
-        <button
-          onClick={toggleFavorite}
-          disabled={!isFav && favorites.length >= MAX_FAV}
-          className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition disabled:opacity-40 ${
-            isFav
-              ? 'border-yellow-400 bg-yellow-50 text-yellow-700'
-              : 'border-gray-300 text-gray-700 hover:bg-gray-50'
-          }`}
-        >
-          {isFav ? '★ 즐겨찾기됨 (해제)' : '☆ 즐겨찾기 추가'}
-        </button>
-      </div>
-
-      {/* 급속 / 완속 / 전체 */}
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <span className="text-sm text-gray-500">🔌 종류</span>
-        {(['fast', 'slow', 'all'] as Mode[]).map((m) => (
-          <button key={m} onClick={() => setMode(m)} className={buttonClass(m === mode)}>
-            {MODE_LABEL[m]}
+            기본값으로
           </button>
-        ))}
-      </div>
-
-      <p className="mt-3 text-sm text-gray-600">
-        {error ? (
-          <span className="text-red-600">⚠️ {error}</span>
-        ) : data ? (
-          <>
-            <b>{data.name}</b> {MODE_LABEL[mode]} 충전기 {totalSum}대 중{' '}
-            <b className="text-green-600">{availableSum}대</b> 사용 가능 · 충전소 {list.length}곳
-            <span className="ml-3">🟢 빈자리 있음 🔴 빈자리 없음</span>
-          </>
+        </div>
+        {favorites.length === 0 ? (
+          <p className="rounded-2xl bg-white p-5 text-sm text-gray-500 shadow-sm">
+            즐겨찾기가 비어 있어요. 아래 지도에서 지역을 고르고 ☆ 즐겨찾기 추가를 눌러보세요.
+          </p>
         ) : (
-          '불러오는 중…'
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {favorites.map((f) => (
+              <AreaCard
+                key={f.code}
+                label={f.label}
+                a={cards[f.code]}
+                active={code === f.code}
+                onClick={() => setCode(f.code)}
+              />
+            ))}
+          </div>
         )}
-      </p>
+      </section>
 
-      <div className="mt-4 grid gap-4 lg:grid-cols-3">
-        {/* 지도 */}
-        <div className="relative lg:col-span-2">
-          <div ref={mapEl} className="h-[480px] rounded-xl bg-gray-100" />
-          {loading && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-white/70 text-sm font-medium text-gray-700">
-              충전소 정보를 불러오는 중… (지역에 따라 몇 초 걸려요)
-            </div>
-          )}
+      {/* ── 지도 ── */}
+      <section className="mt-8 rounded-2xl bg-white p-5 shadow-sm">
+        <h2 className="text-xl font-bold">🗺️ 전국 충전소 지도</h2>
+
+        {/* 즐겨찾기 바로가기 (× 로 삭제) */}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <span className="text-sm text-gray-500">⭐ 즐겨찾기</span>
+          {favorites.map((f) => (
+            <span
+              key={f.code}
+              className={`flex items-center rounded-full text-sm font-medium ${
+                code === f.code ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700'
+              }`}
+            >
+              <button onClick={() => setCode(f.code)} className="py-1.5 pr-1 pl-4">
+                {f.label}
+              </button>
+              <button
+                onClick={() => saveFavorites(favorites.filter((x) => x.code !== f.code))}
+                className="py-1.5 pr-3 pl-1 opacity-60 hover:opacity-100"
+                aria-label={`${f.label} 즐겨찾기 삭제`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
         </div>
 
-        {/* 로드뷰 + 상세 정보 */}
-        <div className="flex flex-col gap-3">
-          <div>
-            <div className="relative h-60 overflow-hidden rounded-xl bg-gray-100">
-              <div ref={rvEl} className="h-full w-full" />
-              {(!selected || noRoadview) && (
-                <div className="absolute inset-0 flex items-center justify-center bg-gray-100 p-4 text-center text-sm text-gray-500">
-                  {!selected
-                    ? '지도나 목록에서 충전소를 누르면 거리 사진(로드뷰)이 나와요'
-                    : '이 위치는 로드뷰 사진이 없어요'}
-                </div>
-              )}
-            </div>
-            {selected && !noRoadview && (
-              <p className="mt-1 text-xs text-gray-500">
-                📍 마커와 ⚡ 이름표가 충전소 위치예요. 지하·실내 주차장은 거리 사진에서 안 보일 수 있어요.
-              </p>
+        {/* 전국 지역 선택 + 즐겨찾기 추가 */}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-sm text-gray-500">📍 지역 선택</span>
+          <select
+            value={sidoCode}
+            onChange={(e) => {
+              const sido = SIDO_LIST.find((s) => s.code === e.target.value);
+              if (sido) setCode(sido.sigungu[0].code);
+            }}
+            className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
+          >
+            {SIDO_LIST.map((s) => (
+              <option key={s.code} value={s.code}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
+          >
+            {currentSido.sigungu.map((g) => (
+              <option key={g.code} value={g.code}>
+                {g.name}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={toggleFavorite}
+            disabled={!isFav && favorites.length >= MAX_FAV}
+            className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition disabled:opacity-40 ${
+              isFav
+                ? 'border-yellow-400 bg-yellow-50 text-yellow-700'
+                : 'border-gray-300 text-gray-700 hover:bg-gray-50'
+            }`}
+          >
+            {isFav ? '★ 즐겨찾기됨 (해제)' : '☆ 즐겨찾기 추가'}
+          </button>
+        </div>
+
+        {/* 급속 / 완속 / 전체 */}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-sm text-gray-500">🔌 종류</span>
+          {(['fast', 'slow', 'all'] as Mode[]).map((m) => (
+            <button key={m} onClick={() => setMode(m)} className={buttonClass(m === mode)}>
+              {MODE_LABEL[m]}
+            </button>
+          ))}
+        </div>
+
+        <p className="mt-3 text-sm text-gray-600">
+          {error ? (
+            <span className="text-red-600">⚠️ {error}</span>
+          ) : data ? (
+            <>
+              <b>{data.name}</b> {MODE_LABEL[mode]} 충전기 {totalSum}대 중{' '}
+              <b className="text-green-600">{availableSum}대</b> 사용 가능 · 충전소 {list.length}곳
+              <span className="ml-2 text-xs text-gray-400">({timeText(data.fetchedAt)} 기준)</span>
+              <span className="ml-3">🟢 빈자리 있음 🔴 빈자리 없음</span>
+            </>
+          ) : (
+            '불러오는 중…'
+          )}
+        </p>
+
+        <div className="mt-4 grid gap-4 lg:grid-cols-3">
+          {/* 지도 */}
+          <div className="relative lg:col-span-2">
+            <div ref={mapEl} className="h-[480px] rounded-xl bg-gray-100" />
+            {loading && (
+              <div className="absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-white/70 text-sm font-medium text-gray-700">
+                충전소 정보를 불러오는 중…
+              </div>
             )}
           </div>
 
-          {selected && sel ? (
-            <div className="rounded-xl border border-gray-200 p-4">
-              <p className="text-lg font-bold">{selected.statNm}</p>
-              <p className="text-sm text-gray-500">{selected.addr}</p>
-              <dl className="mt-3 grid grid-cols-2 gap-y-1.5 text-sm">
-                <dt className="text-gray-500">{MODE_LABEL[mode]} 사용 가능</dt>
-                <dd className="text-right font-bold text-green-600">
-                  {sel.available} / {sel.total}대
-                </dd>
-                <dt className="text-gray-500">급속 / 완속</dt>
-                <dd className="text-right">
-                  {selected.fastTotal}대 / {selected.total - selected.fastTotal}대
-                </dd>
-                <dt className="text-gray-500">최대 출력</dt>
-                <dd className="text-right">{selected.maxOutput}kW</dd>
-                <dt className="text-gray-500">운영 시간</dt>
-                <dd className="text-right">{selected.useTime}</dd>
-                <dt className="text-gray-500">주차</dt>
-                <dd className="text-right">{selected.parkingFree ? '무료' : '유료 또는 확인 필요'}</dd>
-                <dt className="text-gray-500">운영 기관</dt>
-                <dd className="text-right">{selected.busiNm}</dd>
-              </dl>
-              <a
-                href={`https://map.kakao.com/link/to/${encodeURIComponent(selected.statNm)},${selected.lat},${selected.lng}`}
-                target="_blank"
-                rel="noreferrer"
-                className="mt-4 block rounded-lg bg-blue-600 py-2 text-center text-sm font-medium text-white hover:bg-blue-500"
-              >
-                카카오맵으로 길찾기
-              </a>
-            </div>
-          ) : (
-            <p className="rounded-xl border border-dashed border-gray-300 p-4 text-sm text-gray-500">
-              충전소를 선택하면 상세 정보가 여기에 나와요.
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* 목록 */}
-      <h3 className="mt-6 mb-2 font-semibold">{MODE_LABEL[mode]} 빈자리 많은 충전소 TOP 20</h3>
-      <ul className="divide-y divide-gray-100 rounded-xl border border-gray-200">
-        {list.slice(0, 20).map(({ s, total, available }) => (
-          <li key={s.statId}>
-            <button
-              onClick={() => {
-                setSelected(s);
-                mapEl.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              }}
-              className="flex w-full items-center justify-between p-3 text-left hover:bg-gray-50"
-            >
-              <div className="min-w-0">
-                <p className="truncate font-medium">{s.statNm}</p>
-                <p className="truncate text-xs text-gray-500">{s.addr}</p>
+          {/* 로드뷰 + 상세 정보 */}
+          <div className="flex flex-col gap-3">
+            <div>
+              <div className="relative h-60 overflow-hidden rounded-xl bg-gray-100">
+                <div ref={rvEl} className="h-full w-full" />
+                {(!selected || noRoadview) && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-gray-100 p-4 text-center text-sm text-gray-500">
+                    {!selected
+                      ? '지도나 목록에서 충전소를 누르면 거리 사진(로드뷰)이 나와요'
+                      : '이 위치는 로드뷰 사진이 없어요'}
+                  </div>
+                )}
               </div>
-              <div className="ml-3 shrink-0 text-right">
-                <p className={`font-bold ${available > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                  {available} / {total}대
+              {selected && (
+                <p
+                  className={`mt-2 rounded-lg p-2 text-xs ${
+                    selected.floorType === 'B'
+                      ? 'bg-purple-50 text-purple-800'
+                      : 'bg-gray-50 text-gray-600'
+                  }`}
+                >
+                  📍 {locationGuide(selected)}
                 </p>
-                <p className="text-xs text-gray-500">최대 {s.maxOutput}kW</p>
+              )}
+            </div>
+
+            {selected && sel ? (
+              <div className="rounded-xl border border-gray-200 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-lg font-bold">{selected.statNm}</p>
+                  {selFloor && (
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ${
+                        selected.floorType === 'B'
+                          ? 'bg-purple-100 text-purple-700'
+                          : 'bg-sky-100 text-sky-700'
+                      }`}
+                    >
+                      {selected.floorType === 'B' ? '🅿️ ' : '🏢 '}
+                      {selFloor}
+                    </span>
+                  )}
+                </div>
+                <p className="text-sm text-gray-500">{selected.addr}</p>
+                {selDetail && <p className="mt-1 text-sm text-gray-700">↳ 상세 위치: {selDetail}</p>}
+
+                <dl className="mt-3 grid grid-cols-2 gap-y-1.5 text-sm">
+                  <dt className="text-gray-500">{MODE_LABEL[mode]} 사용 가능</dt>
+                  <dd className="text-right font-bold text-green-600">
+                    {sel.available} / {sel.total}대
+                  </dd>
+                  <dt className="text-gray-500">급속 / 완속</dt>
+                  <dd className="text-right">
+                    {selected.fastTotal}대 / {selected.total - selected.fastTotal}대
+                  </dd>
+                  <dt className="text-gray-500">최대 출력</dt>
+                  <dd className="text-right">{selected.maxOutput}kW</dd>
+                  <dt className="text-gray-500">운영 시간</dt>
+                  <dd className="text-right">{selected.useTime}</dd>
+                  <dt className="text-gray-500">주차</dt>
+                  <dd className="text-right">{selected.parkingFree ? '무료' : '유료 또는 확인 필요'}</dd>
+                  <dt className="text-gray-500">운영 기관</dt>
+                  <dd className="text-right">{selected.busiNm}</dd>
+                </dl>
+                <a
+                  href={`https://map.kakao.com/link/to/${encodeURIComponent(selected.statNm)},${selected.lat},${selected.lng}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-4 block rounded-lg bg-blue-600 py-2 text-center text-sm font-medium text-white hover:bg-blue-500"
+                >
+                  카카오맵으로 길찾기
+                </a>
               </div>
-            </button>
-          </li>
-        ))}
-        {!loading && list.length === 0 && (
-          <li className="p-3 text-sm text-gray-500">이 지역에는 해당 종류의 충전기 정보가 없어요.</li>
-        )}
-      </ul>
-    </section>
+            ) : (
+              <p className="rounded-xl border border-dashed border-gray-300 p-4 text-sm text-gray-500">
+                충전소를 선택하면 상세 정보가 여기에 나와요.
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* 목록 */}
+        <h3 className="mt-6 mb-2 font-semibold">{MODE_LABEL[mode]} 빈자리 많은 충전소 TOP 20</h3>
+        <ul className="divide-y divide-gray-100 rounded-xl border border-gray-200">
+          {list.slice(0, 20).map(({ s, total, available }) => {
+            const floor = floorLabel(s);
+            return (
+              <li key={s.statId}>
+                <button
+                  onClick={() => {
+                    setSelected(s);
+                    mapEl.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }}
+                  className="flex w-full items-center justify-between p-3 text-left hover:bg-gray-50"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-medium">
+                      {s.statNm}
+                      {floor && (
+                        <span
+                          className={`ml-2 rounded-full px-1.5 py-0.5 text-[11px] font-semibold ${
+                            s.floorType === 'B'
+                              ? 'bg-purple-100 text-purple-700'
+                              : 'bg-sky-100 text-sky-700'
+                          }`}
+                        >
+                          {floor}
+                        </span>
+                      )}
+                    </p>
+                    <p className="truncate text-xs text-gray-500">{s.addr}</p>
+                  </div>
+                  <div className="ml-3 shrink-0 text-right">
+                    <p className={`font-bold ${available > 0 ? 'text-green-600' : 'text-red-600'}`}>
+                      {available} / {total}대
+                    </p>
+                    <p className="text-xs text-gray-500">최대 {s.maxOutput}kW</p>
+                  </div>
+                </button>
+              </li>
+            );
+          })}
+          {!loading && list.length === 0 && (
+            <li className="p-3 text-sm text-gray-500">이 지역에는 해당 종류의 충전기 정보가 없어요.</li>
+          )}
+        </ul>
+      </section>
+    </>
   );
 }

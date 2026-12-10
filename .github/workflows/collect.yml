@@ -2,7 +2,7 @@ name: Collect EV charger data
 
 on:
   schedule:
-    - cron: '*/15 * * * *'   # 15분마다 실행
+    - cron: '*/30 * * * *'   # 30분마다 실행 (전국 구조의 안전망)
   workflow_dispatch:          # 수동 실행 버튼
 
 jobs:
