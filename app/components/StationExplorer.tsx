@@ -7,6 +7,7 @@ import { FAVORITES, SIDO_LIST, findSigungu } from '@/app/lib/regions';
 import InsightPanel from '@/app/components/InsightPanel';
 import NearbyPanel, { type NearbyStation } from '@/app/components/NearbyPanel';
 import BrokenPanel, { brokenParts, type BrokenInfo } from '@/app/components/BrokenPanel';
+import InfraPanel from '@/app/components/InfraPanel';
 
 declare global {
   interface Window {
@@ -767,6 +768,9 @@ export default function StationExplorer() {
           )}
         </ul>
       </section>
+
+      {/* ── 📊 전국 충전 인프라 분석 ── */}
+      <InfraPanel />
     </>
   );
 }
