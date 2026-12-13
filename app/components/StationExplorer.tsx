@@ -4,6 +4,7 @@ import Script from 'next/script';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AreaSummary, StationDetail } from '@/app/lib/area';
 import { FAVORITES, SIDO_LIST, findSigungu } from '@/app/lib/regions';
+import InsightPanel from '@/app/components/InsightPanel';
 
 declare global {
   interface Window {
@@ -503,6 +504,16 @@ export default function StationExplorer() {
             '불러오는 중…'
           )}
         </p>
+
+        {/* 🧠 지능 분석: 혼잡도 패턴 · 예측 · 추천 */}
+        <InsightPanel
+          code={code}
+          data={data}
+          onSelect={(s) => {
+            setSelected(s);
+            mapEl.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }}
+        />
 
         <div className="mt-4 grid gap-4 lg:grid-cols-3">
           {/* 지도 */}
