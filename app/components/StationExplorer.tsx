@@ -5,6 +5,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AreaSummary, StationDetail } from '@/app/lib/area';
 import { FAVORITES, SIDO_LIST, findSigungu } from '@/app/lib/regions';
 import InsightPanel from '@/app/components/InsightPanel';
+import NearbyPanel, { type NearbyStation } from '@/app/components/NearbyPanel';
+import BrokenPanel, { brokenParts, type BrokenInfo } from '@/app/components/BrokenPanel';
 
 declare global {
   interface Window {
@@ -68,6 +70,17 @@ function markerImage(color: string) {
     `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
     new kakao.maps.Size(24, 24),
     { offset: new kakao.maps.Point(12, 12) },
+  );
+}
+
+// 내 위치 마커 (파란 점 + 연한 원)
+function myLocationImage() {
+  const { kakao } = window;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="15" fill="#2563eb" fill-opacity="0.2"/><circle cx="16" cy="16" r="7" fill="#2563eb" stroke="white" stroke-width="3"/></svg>`;
+  return new kakao.maps.MarkerImage(
+    `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
+    new kakao.maps.Size(32, 32),
+    { offset: new kakao.maps.Point(16, 16) },
   );
 }
 
@@ -157,6 +170,8 @@ export default function StationExplorer() {
   const [selected, setSelected] = useState<StationDetail | null>(null);
   const [mapReady, setMapReady] = useState(false);
   const [noRoadview, setNoRoadview] = useState(false);
+  const [broken, setBroken] = useState<BrokenInfo | null>(null);
+  const [myPos, setMyPos] = useState<{ lat: number; lng: number } | null>(null);
 
   const mapEl = useRef<HTMLDivElement>(null);
   const rvEl = useRef<HTMLDivElement>(null);
@@ -165,10 +180,17 @@ export default function StationExplorer() {
   const roadviewRef = useRef<any>(null);
   const rvTargetRef = useRef<{ lat: number; lng: number; label: string } | null>(null);
   const rvItemsRef = useRef<any[]>([]);
+  const myMarkerRef = useRef<any>(null);
+  const selectedRef = useRef<StationDetail | null>(null);
+  const pendingRef = useRef<string | null>(null); // 다른 지역으로 이동한 뒤 선택할 충전소
 
   const sidoCode = code.slice(0, 2);
   const currentSido = SIDO_LIST.find((s) => s.code === sidoCode) ?? SIDO_LIST[0];
   const isFav = favorites.some((f) => f.code === code);
+
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
 
   // ── 즐겨찾기: 브라우저에 저장된 목록 불러오기 ──
   useEffect(() => {
@@ -206,7 +228,7 @@ export default function StationExplorer() {
       setCards({});
       return;
     }
-    let ignore = false; // 즐겨찾기가 바뀌면 이전 요청의 늦은 응답은 무시
+    let ignore = false;
     const codes = favorites.map((f) => f.code).join(',');
     const load = () =>
       fetch(`/api/areas?codes=${codes}`)
@@ -230,6 +252,7 @@ export default function StationExplorer() {
     let ignore = false;
     setLoading(true);
     setError('');
+    setSelected(null);
     fetch(`/api/stations?code=${code}`)
       .then(async (res) => {
         const json = await res.json();
@@ -252,6 +275,26 @@ export default function StationExplorer() {
       ignore = true;
     };
   }, [code]);
+
+  // ── 지역이 바뀌면 고장·점검 정보 받아오기 ──
+  useEffect(() => {
+    let ignore = false;
+    setBroken(null);
+    fetch(`/api/broken?code=${code}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!ignore) setBroken(json);
+      })
+      .catch(() => {});
+    return () => {
+      ignore = true;
+    };
+  }, [code]);
+
+  const brokenMap = useMemo(
+    () => new Map((broken?.stations ?? []).map((s) => [s.statId, s])),
+    [broken],
+  );
 
   // 현재 지역 + 종류에 맞는 충전소 목록 (빈자리 많은 순)
   const list = useMemo(
@@ -314,20 +357,22 @@ export default function StationExplorer() {
     rv._placeTarget = placeTarget;
   }, [mapReady]);
 
-  // ── ② 데이터·종류가 바뀌면 마커 다시 그리기 ──
+  // ── ② 데이터·종류·고장 정보가 바뀌면 마커 다시 그리기 ──
   useEffect(() => {
     if (!mapRef.current) return;
     const { kakao } = window;
     const green = markerImage('#16a34a');
     const red = markerImage('#dc2626');
+    const gray = markerImage('#9ca3af');
     const bounds = new kakao.maps.LatLngBounds();
 
     const markers = list.map(({ s, available }) => {
       const pos = new kakao.maps.LatLng(s.lat, s.lng);
       bounds.extend(pos);
+      const allBroken = brokenMap.get(s.statId)?.allBroken;
       const marker = new kakao.maps.Marker({
         position: pos,
-        image: available > 0 ? green : red,
+        image: allBroken ? gray : available > 0 ? green : red,
         title: s.statNm,
       });
       kakao.maps.event.addListener(marker, 'click', () => setSelected(s));
@@ -336,9 +381,18 @@ export default function StationExplorer() {
 
     clustererRef.current.clear();
     clustererRef.current.addMarkers(markers);
-    if (markers.length > 0) mapRef.current.setBounds(bounds);
-    setSelected(null);
-  }, [list, mapReady]);
+    // 충전소를 보고 있는 중이면 지도 범위를 바꾸지 않음
+    if (markers.length > 0 && !selectedRef.current) mapRef.current.setBounds(bounds);
+  }, [list, mapReady, brokenMap]);
+
+  // ── 다른 지역으로 이동한 뒤, 기다리던 충전소 선택 ──
+  useEffect(() => {
+    const id = pendingRef.current;
+    if (!id || !data) return;
+    pendingRef.current = null;
+    const s = data.stations.find((x) => x.statId === id);
+    if (s) setSelected(s);
+  }, [data]);
 
   // ── ③ 충전소를 선택하면 지도 확대 + 로드뷰 ──
   useEffect(() => {
@@ -368,9 +422,55 @@ export default function StationExplorer() {
     });
   }, [selected]);
 
+  // ── ④ 내 위치 마커 ──
+  useEffect(() => {
+    if (!myPos || !mapRef.current) return;
+    const { kakao } = window;
+    const pos = new kakao.maps.LatLng(myPos.lat, myPos.lng);
+    if (!myMarkerRef.current) {
+      myMarkerRef.current = new kakao.maps.Marker({ position: pos, image: myLocationImage(), zIndex: 10 });
+      myMarkerRef.current.setMap(mapRef.current);
+    } else {
+      myMarkerRef.current.setPosition(pos);
+    }
+  }, [myPos, mapReady]);
+
+  // 지도로 화면 이동
+  function scrollToMap() {
+    mapEl.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  // 내 주변 충전소를 누르면: 다른 지역이면 그 지역으로 이동한 뒤 선택
+  function pickNearby(s: NearbyStation) {
+    if (s.zscode !== code && findSigungu(s.zscode)) {
+      pendingRef.current = s.statId;
+      setCode(s.zscode);
+    } else {
+      const found = data?.stations.find((x) => x.statId === s.statId);
+      if (found) {
+        setSelected(found);
+      } else if (mapRef.current) {
+        const { kakao } = window;
+        mapRef.current.setLevel(3);
+        mapRef.current.panTo(new kakao.maps.LatLng(s.lat, s.lng));
+      }
+    }
+    scrollToMap();
+  }
+
+  // 고장 목록에서 누르면 그 충전소 선택
+  function pickBroken(statId: string) {
+    const found = data?.stations.find((x) => x.statId === statId);
+    if (found) {
+      setSelected(found);
+      scrollToMap();
+    }
+  }
+
   const sel = selected ? countsFor(selected, mode) : null;
   const selFloor = selected ? floorLabel(selected) : '';
   const selDetail = selected ? [selected.addrDetail, selected.location].filter(Boolean).join(' · ') : '';
+  const selBroken = selected ? brokenMap.get(selected.statId) : undefined;
 
   return (
     <>
@@ -490,6 +590,9 @@ export default function StationExplorer() {
           ))}
         </div>
 
+        {/* 📍 내 위치 기반 추천 */}
+        <NearbyPanel onLocate={setMyPos} onPick={pickNearby} />
+
         <p className="mt-3 text-sm text-gray-600">
           {error ? (
             <span className="text-red-600">⚠️ {error}</span>
@@ -498,7 +601,7 @@ export default function StationExplorer() {
               <b>{data.name}</b> {MODE_LABEL[mode]} 충전기 {totalSum}대 중{' '}
               <b className="text-green-600">{availableSum}대</b> 사용 가능 · 충전소 {list.length}곳
               <span className="ml-2 text-xs text-gray-400">({timeText(data.fetchedAt)} 기준)</span>
-              <span className="ml-3">🟢 빈자리 있음 🔴 빈자리 없음</span>
+              <span className="ml-3">🟢 빈자리 있음 🔴 빈자리 없음 ⚪ 전체 사용 불가</span>
             </>
           ) : (
             '불러오는 중…'
@@ -511,7 +614,7 @@ export default function StationExplorer() {
           data={data}
           onSelect={(s) => {
             setSelected(s);
-            mapEl.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            scrollToMap();
           }}
         />
 
@@ -572,6 +675,14 @@ export default function StationExplorer() {
                 <p className="text-sm text-gray-500">{selected.addr}</p>
                 {selDetail && <p className="mt-1 text-sm text-gray-700">↳ 상세 위치: {selDetail}</p>}
 
+                {selBroken && (
+                  <p className="mt-2 rounded-lg bg-red-50 p-2 text-xs text-red-700">
+                    ⚠️ {selBroken.broken}대 사용 불가 ({brokenParts(selBroken)})
+                    {selBroken.allBroken ? ' · 지금은 이 충전소 전체를 쓸 수 없어요' : ''}
+                    {selBroken.longTerm ? ' · 장기 고장 의심' : ''}
+                  </p>
+                )}
+
                 <dl className="mt-3 grid grid-cols-2 gap-y-1.5 text-sm">
                   <dt className="text-gray-500">{MODE_LABEL[mode]} 사용 가능</dt>
                   <dd className="text-right font-bold text-green-600">
@@ -607,6 +718,9 @@ export default function StationExplorer() {
           </div>
         </div>
 
+        {/* 🔧 고장·점검 의심 충전기 */}
+        <BrokenPanel name={data?.name} info={broken} onSelect={pickBroken} />
+
         {/* 목록 */}
         <h3 className="mt-6 mb-2 font-semibold">{MODE_LABEL[mode]} 빈자리 많은 충전소 TOP 20</h3>
         <ul className="divide-y divide-gray-100 rounded-xl border border-gray-200">
@@ -617,7 +731,7 @@ export default function StationExplorer() {
                 <button
                   onClick={() => {
                     setSelected(s);
-                    mapEl.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    scrollToMap();
                   }}
                   className="flex w-full items-center justify-between p-3 text-left hover:bg-gray-50"
                 >
